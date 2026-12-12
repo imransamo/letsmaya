@@ -14,6 +14,8 @@ const path = require("path");
 
 const { Tenants, Bots, Conversations, Messages, Leads, flush, store } = require("./db");
 const crypto = require("node:crypto");
+const { metaClient,validMetaId,validPin }=require("./meta-embedded-signup");
+const {credentialKeyReady,sealCredential}=require("./wa-credentials");
 const { publicBot,cleanKnowledge,snapshot } = require("./workspace");
 const { buildPrompt, listIndustries, TEMPLATES } = require("./templates");
 const { handleInbound, parseMetaWebhook, sendWhatsApp, simulate } = require("./engine");
@@ -200,7 +202,7 @@ app.put("/api/bots/:botId", auth, ownBot, (req, res) => {
   const b=req.body||{}, fields={};
   for(const k of ["business_name","system_prompt","greeting","language","manager_phone"])if(typeof b[k]==="string")fields[k]=b[k].slice(0,k==="system_prompt"?20000:500);
   if(Object.hasOwn(TEMPLATES,b.industry))fields.industry=b.industry;
-  if(b.active===0||b.active===1)fields.active=b.active;
+  if(b.active===0||b.active===1){if(b.active===1&&["connecting","failed","connected_pending_activation"].includes(req.bot.meta_embedded_status))return res.status(409).json({error:"Use the verified activation flow"});fields.active=b.active;}
   // Do not allow ordinary updates to overwrite Meta credentials or connection state.
   if(["meta_phone_id","meta_token","meta_verify_token"].some(k=>k in b))return res.status(400).json({error:"Manual Meta connection requires a verified setup; use guided connection."});
   const updated=Bots.update(req.bot.id,fields);
@@ -244,17 +246,57 @@ app.post("/api/bots/:botId/conversations/:convId/reply",auth,ownBot,ownedConvers
 });
 
 // ─── Meta Embedded Signup config for SaaS onboarding ─────────────────────────
-app.get("/api/meta/app-config", auth, (_req, res) => {
-  res.json({
-    appId: META_APP_ID,
-    configId: META_CONFIG_ID,
-    apiVersion: META_API_VERSION,
-    redirectUri: `${PUBLIC_BASE_URL}/auth/facebook/callback`,
-    ready: false, // Legacy Embedded Signup is disabled pending the verified v4+ integration.
-  });
+// Default closed. Explicit pilot email + pilot number prevents accidental onboarding.
+const pilotEmails=new Set((process.env.META_PILOT_EMAILS||'').toLowerCase().split(',').map(x=>x.trim()).filter(Boolean));
+const pilotPhones=new Set((process.env.META_PILOT_PHONES||'').split(',').map(x=>x.replace(/\D/g,'')).filter(x=>/^\d{7,15}$/.test(x)));
+const pilotVersion=process.env.META_PILOT_API_VERSION||'';
+const attempts=new Map();
+function pilotReady(req){
+ return process.env.META_PILOT_ENABLED==='true'&&validMetaId(process.env.META_APP_ID)&&validMetaId(process.env.META_CONFIG_ID)&&!!META_APP_SECRET&&/^v\d+\.\d+$/.test(pilotVersion)&&pilotPhones.size>0&&credentialKeyReady()&&pilotEmails.has(String(Tenants.byId(req.tenant.id)?.email||'').toLowerCase());
+}
+app.get('/api/meta/app-config',auth,(req,res)=>res.json({appId:META_APP_ID,configId:META_CONFIG_ID,apiVersion:pilotVersion,ready:pilotReady(req)}));
+app.post('/api/bots/:botId/embedded-signup/start',auth,ownBot,(req,res)=>{
+ if(!pilotReady(req))return res.status(503).json({error:'Pilot not enabled for this account'});
+ const bot=req.bot;
+ if(bot.meta_phone_id||bot.meta_token||['connecting','failed','connected_pending_activation'].includes(bot.meta_embedded_status))return res.status(409).json({error:'Existing or incomplete connection requires administrator reconciliation'});
+ const nonce=crypto.randomBytes(32).toString('base64url');
+ attempts.set(bot.id,{nonce,expires:Date.now()+900000,owner:req.tenant.id});
+ for(const [id,a] of attempts)if(a.expires<Date.now())attempts.delete(id);
+ res.json({nonce,appId:META_APP_ID,configId:META_CONFIG_ID,apiVersion:pilotVersion});
 });
-
-app.post("/api/bots/:botId/embedded-signup",auth,ownBot,(_req,res)=>res.status(503).json({error:"New WhatsApp connections are paused pending verified Meta Embedded Signup configuration. Existing connections are unchanged."}));
+app.post('/api/bots/:botId/embedded-signup',auth,ownBot,async(req,res)=>{
+ if(!pilotReady(req))return res.status(503).json({error:'Pilot not enabled for this account'});
+ const bot=req.bot, a=attempts.get(bot.id),{nonce,code,phone_number_id:phoneId,waba_id:wabaId,pin,event}=req.body||{};
+ if(!a||a.owner!==req.tenant.id||a.expires<Date.now()||a.nonce!==nonce)return res.status(400).json({error:'Expired or invalid signup attempt'});
+ if(event!=='FINISH'||typeof code!=='string'||!code||code.length>4096||!validMetaId(phoneId)||!validMetaId(wabaId)||!validPin(pin))return res.status(400).json({error:'Completed Meta signup and six-digit registration PIN required'});
+ if(bot.meta_phone_id||bot.meta_token||bot.meta_embedded_status==='connecting')return res.status(409).json({error:'Connection already exists or needs reconciliation'});
+ attempts.delete(bot.id);
+ Bots.update(bot.id,{active:0,meta_embedded_status:'connecting'});flush();
+ let reserved=false;
+ try{
+  const client=metaClient({appId:META_APP_ID,appSecret:META_APP_SECRET,version:pilotVersion});
+  const {token,expiresAt}=await client.exchange(code);
+  const display=await client.verifyNumber({token,wabaId,phoneId});
+  if(!pilotPhones.has(display))throw Error('pilot_number_not_allowed');
+  if(!Bots.phoneAvailable(bot.id,phoneId))throw Error('duplicate_number');
+  const encrypted=sealCredential(token,bot.id);
+  // Reserve locally before mutating Meta, never assign another bot's number.
+  Bots.update(bot.id,{meta_phone_id:phoneId,meta_waba_id:wabaId,meta_token:encrypted,meta_display_phone:display,meta_token_expiry:expiresAt,meta_subscribe_status:'pending'});
+  reserved=true;flush();
+  await client.activate({token,wabaId,phoneId,pin});
+  Bots.update(bot.id,{meta_embedded_status:'connected_pending_activation',meta_subscribe_status:'subscribed',meta_onboarded_at:new Date().toISOString(),active:0});flush();
+  res.json({ok:true,bot:publicBot(bot)});
+ }catch(e){
+  Bots.update(bot.id,{meta_embedded_status:reserved?'failed':'manual',active:0});flush();
+  res.status(409).json({error:reserved?'Meta connection incomplete. Administrator reconciliation required; do not reconnect.':'Signup failed verification. Restart the pilot flow.'});
+ }
+});
+app.post('/api/bots/:botId/embedded-signup/activate',auth,ownBot,(req,res)=>{
+ if(!pilotReady(req))return res.status(503).json({error:'Pilot not enabled'});
+ const b=req.bot;
+ if(b.meta_embedded_status!=='connected_pending_activation'||!b.meta_token||!b.meta_phone_id||b.meta_subscribe_status!=='subscribed'||!pilotPhones.has(b.meta_display_phone)||!Bots.phoneAvailable(b.id,b.meta_phone_id)||(b.meta_token_expiry&&Date.parse(b.meta_token_expiry)<=Date.now()))return res.status(409).json({error:'Connection is not ready'});
+ Bots.update(b.id,{meta_embedded_status:'connected',active:1});flush();res.json(publicBot(b));
+});
 
 // ─── Test console: simulate a customer message (no WhatsApp needed) ────────────
 app.post("/api/bots/:botId/test", auth, ownBot, async (req, res) => {

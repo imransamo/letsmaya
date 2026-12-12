@@ -445,8 +445,10 @@ function tabSettings(){
     <p class="muted" style="margin-bottom:12px">Connect through a verified Meta Embedded Signup configuration.</p>
     <div class="card" style="box-shadow:none;margin-bottom:16px;background:var(--paper)">
       <h3 style="font-family:Fraunces;font-size:18px;margin-bottom:8px">Guided setup for clients</h3>
-      <p class="muted" style="margin-bottom:12px">New connections are paused until the modern Meta integration is verified. Existing WhatsApp connections are retained.</p>
-      <button class="btn btn-teal btn-sm" onclick="connectWhatsAppEmbedded()">Connect WhatsApp with Meta</button>
+      <p class="muted" style="margin-bottom:12px">New connections are available only to authorized pilot accounts. Existing connections are retained.</p>
+      <div class="field" style="max-width:280px"><label for="regPin">Choose a six-digit WhatsApp registration PIN</label><input id="regPin" type="password" maxlength="6" inputmode="numeric" autocomplete="off"></div><button class="btn btn-teal btn-sm" onclick="connectWhatsAppEmbedded()">Connect WhatsApp with Meta</button>
+      ${b.meta_embedded_status==="connected_pending_activation"?'<button class="btn btn-amber btn-sm" onclick="activatePilot()">Activate AI</button>':''}
+      <p class="muted">Pilot test: ${b.meta_first_inbound_at?"Inbound verified":"Awaiting inbound"} · ${b.meta_first_reply_at?"Meta accepted reply":"Awaiting reply"}</p>
       <p id="waStatus" class="muted" style="margin-top:10px;font-size:13px">
         Status: ${esc(b.meta_embedded_status||'not connected')} ${b.meta_phone_id?`· Phone ID: ${esc(b.meta_phone_id)}`:''}
       </p>
@@ -481,53 +483,46 @@ function loadFacebookSdk(appId, apiVersion){
     document.body.appendChild(s);
   });
 }
-window.addEventListener('message', (event)=>{
-  if(!['https://www.facebook.com','https://web.facebook.com'].includes(event.origin)) return;
-  try{
-    const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
-    if(data && data.type === 'WA_EMBEDDED_SIGNUP'){
-      STATE.waSignupPayload = data;
-      const el = document.getElementById('waStatus');
-      if(el && data.event) el.textContent = 'Meta signup event: ' + data.event;
-    }
-  }catch(_e){}
+let metaAttempt=null;
+window.addEventListener('message',event=>{
+ if(!metaAttempt||!['https://www.facebook.com','https://web.facebook.com'].includes(event.origin))return;
+ try{const d=typeof event.data==='string'?JSON.parse(event.data):event.data;
+ if(d?.type!=='WA_EMBEDDED_SIGNUP')return;
+ if(d.event==='FINISH'){metaAttempt.finish=d.data||{};completePilot()}
+ else if(['CANCEL','ERROR'].includes(d.event)){metaAttempt=null;showMeta('Meta signup not completed. Start again.')}
+ }catch{}
 });
-async function connectWhatsAppEmbedded(){
-  const cfg = await getMetaConfig();
-  if(!cfg.ready) return alert('New connections are paused until the verified Meta Embedded Signup upgrade is ready. Existing connections are unchanged.');
-  const status = document.getElementById('waStatus');
-  if(status) status.textContent = 'Opening Meta Embedded Signup...';
-  await loadFacebookSdk(cfg.appId, cfg.apiVersion);
-  FB.login(async function(response){
-    try{
-      if(!response.authResponse || !response.authResponse.code){
-        if(status) status.textContent = 'WhatsApp connection cancelled.';
-        return alert('Meta signup was cancelled or did not return a code.');
-      }
-      if(status) status.textContent = 'Saving WhatsApp connection...';
-      const payload = { code: response.authResponse.code, signup_payload: STATE.waSignupPayload || {} };
-      const d = payload.signup_payload.data || {};
-      if(d.phone_number_id) payload.phone_number_id = d.phone_number_id;
-      if(d.waba_id) payload.waba_id = d.waba_id;
-      if(d.business_id) payload.business_id = d.business_id;
-      const r = await fetch(`/api/bots/${STATE.bot.id}/embedded-signup`,{
-        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
-      });
-      const result = await r.json();
-      if(!r.ok) throw new Error(result.error || 'Could not save WhatsApp connection');
-      alert('WhatsApp connected to this agent.');
-      await selectBot(STATE.bot.id);
-    }catch(e){
-      if(status) status.textContent = 'Error: ' + e.message;
-      alert(e.message);
-    }
-  }, {
-    config_id: cfg.configId,
-    response_type: 'code',
-    override_default_response_type: true,
-    extras: { setup: {} }
-  });
+function showMeta(text){const el=$('#waStatus');if(el)el.textContent=text}
+async function completePilot(){
+ const a=metaAttempt;if(!a?.code||!a.finish||a.sending)return;a.sending=true;
+ try{
+  if(STATE.bot?.id!==a.bot)throw Error('Agent changed. Start again.');
+  const f=a.finish;
+  await request('/api/bots/'+encodeURIComponent(a.bot)+'/embedded-signup','POST',{nonce:a.nonce,code:a.code,event:'FINISH',phone_number_id:f.phone_number_id,waba_id:f.waba_id,pin:a.pin});
+  metaAttempt=null;if(STATE.bot?.id===a.bot){await selectBot(a.bot);showMeta('Connection completed. Activate AI to test.')}
+ }catch(e){metaAttempt=null;showMeta(e.message)}
 }
+async function connectWhatsAppEmbedded(){
+ const bot=STATE.bot.id,pin=$('#regPin')?.value||'';
+ if(!/^\d{6}$/.test(pin))return showMeta('Choose a six-digit registration PIN first.');
+ if(metaAttempt)return showMeta('A signup is already in progress.');
+ try{
+ const cfg=await request('/api/bots/'+encodeURIComponent(bot)+'/embedded-signup/start','POST');
+ await loadFacebookSdk(cfg.appId,cfg.apiVersion);
+ if(STATE.bot?.id!==bot)throw Error('Agent changed. Start again.');
+ metaAttempt={bot,pin,nonce:cfg.nonce,expires:Date.now()+900000};
+ $('#regPin').value='';
+ showMeta('Complete Meta signup and number verification.');
+ FB.login(response=>{
+  if(!metaAttempt||metaAttempt.bot!==bot)return;
+  if(!response?.authResponse?.code){metaAttempt=null;showMeta('Meta signup cancelled.');return}
+  metaAttempt.code=response.authResponse.code;completePilot();
+ },{config_id:cfg.configId,response_type:'code',override_default_response_type:true,extras:{setup:{}}});
+ const attempt=metaAttempt;
+ setTimeout(()=>{if(metaAttempt===attempt){metaAttempt=null;showMeta('Signup expired. Start again.')}},900000);
+ }catch(e){metaAttempt=null;showMeta(e.message)}
+}
+async function activatePilot(){try{await request(botPath()+'/embedded-signup/activate','POST');await selectBot(STATE.bot.id)}catch(e){showMeta(e.message)}}
 
 async function put(fields){ STATE.bot = await request(botPath(),'PUT',fields); }
 

@@ -77,7 +77,7 @@ const Bots = {
   byPhoneId: (meta_phone_id) => {
     if (!meta_phone_id) return null;
     const matches=store.bots.filter(b=>b.meta_phone_id===meta_phone_id);
-    return matches.length===1&&matches[0].active?matches[0]:null;
+    return matches.length===1&&matches[0].active&&!["connecting","failed","connected_pending_activation"].includes(matches[0].meta_embedded_status)?matches[0]:null;
   },
   phoneAvailable: (id,phone) => !phone||!store.bots.some(b=>b.id!==id&&b.meta_phone_id===phone),
   byVerifyToken: (token) => store.bots.find((b) => b.meta_verify_token && b.meta_verify_token === token),
@@ -87,7 +87,7 @@ const Bots = {
     const allowed = [
       "business_name","industry","system_prompt","greeting","language","manager_phone",
       "meta_phone_id","meta_token","meta_verify_token","meta_waba_id","meta_business_id",
-      "meta_embedded_status","meta_onboarded_at","meta_subscribe_status","active","knowledge"
+      "meta_embedded_status","meta_onboarded_at","meta_subscribe_status","active","knowledge","meta_display_phone","meta_token_expiry","meta_first_inbound_at","meta_first_reply_at"
     ];
     if ("meta_phone_id" in fields && !Bots.phoneAvailable(id,fields.meta_phone_id)) throw new Error("WhatsApp number is already assigned.");
     for (const k of allowed) if (k in fields) b[k] = fields[k];

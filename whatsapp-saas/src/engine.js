@@ -18,6 +18,7 @@ const Anthropic = require("@anthropic-ai/sdk");
 const { Bots, Conversations, Messages, Leads } = require("./db");
 const { extractLead } = require("./templates");
 const { promptFor } = require("./workspace");
+const { openCredential }=require("./wa-credentials");
 
 const META_API_VERSION = process.env.META_API_VERSION || "v21.0";
 const GLOBAL_ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || "";
@@ -54,11 +55,14 @@ async function sendWhatsApp(bot, toPhone, text) {
     return { demo: true };
   }
   if(!/^\d{7,15}$/.test(clean)||!text||String(text).length>4096)throw Error("Invalid outbound message");
+  if(bot.meta_token_expiry&&Date.parse(bot.meta_token_expiry)<=Date.now())throw Error("Meta token expired");
+  if(Bots.byPhoneId(bot.meta_phone_id)!==bot)throw Error("Route is not active");
+  const token=openCredential(bot.meta_token,bot.id);
   const url = `https://graph.facebook.com/${META_API_VERSION}/${bot.meta_phone_id}/messages`;
   const res = await axios.post(
     url,
     { messaging_product: "whatsapp", recipient_type: "individual", to: clean, type: "text", text: { body: text } },
-    { headers: { Authorization: `Bearer ${bot.meta_token}`, "Content-Type": "application/json" }, timeout: 30000 }
+    { headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, timeout: 30000 }
   );
   return res.data;
 }
@@ -124,6 +128,7 @@ async function processInbound({bot,customer,text,metaId,timestamp}){
  if(Messages.hasInbound(bot.id,metaId))return {duplicate:true};
  const conv=Conversations.getOrCreate(bot.id,bot.tenant_id,customer);
  Messages.add(conv.id,bot.id,'user',text,{meta_id:metaId});
+ if(!bot.meta_first_inbound_at)Bots.update(bot.id,{meta_first_inbound_at:new Date().toISOString()});
  Conversations.update(conv.id,{last_inbound_at:Math.min(Date.now(),timestamp||Date.now())});
  Conversations.touch(conv.id,text.slice(0,120));
  if(conv.taken_over)return {paused:true};
@@ -139,7 +144,7 @@ async function processInbound({bot,customer,text,metaId,timestamp}){
  let accepted=false;
  try{const sent=await sendWhatsApp(bot,customer,reply);accepted=!!sent?.messages?.[0]?.id}catch{console.error('WhatsApp reply failed')}
  Messages.add(conv.id,bot.id,'assistant',reply,{delivery:accepted?'accepted':'failed'});
- if(accepted){Conversations.touch(conv.id,reply.slice(0,120));if(out.lead&&!conv.taken_over)await alertManager(bot,customer,out.lead);}
+ if(accepted){if(!bot.meta_first_reply_at)Bots.update(bot.id,{meta_first_reply_at:new Date().toISOString()});Conversations.touch(conv.id,reply.slice(0,120));if(out.lead&&!conv.taken_over)await alertManager(bot,customer,out.lead);}
  else Conversations.update(conv.id,{needs_human:true});
  return {reply,lead:out.lead,accepted};
 }
