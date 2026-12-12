@@ -122,6 +122,11 @@
   .testbar{display:flex;gap:8px}
   .testbar input{flex:1}
   .muted{color:var(--muted);font-size:14px}
+  .panel{min-width:0}.tabs{overflow-x:auto;white-space:nowrap}.tab{flex-shrink:0}.dwrap{max-width:1440px}
+  .inbox-grid{display:grid;grid-template-columns:minmax(200px,32%) minmax(0,1fr);border:1px solid var(--line);border-radius:14px;overflow:hidden;min-height:530px}
+  .inbox-side{border-right:1px solid var(--line);padding:12px;background:var(--card);min-width:0}.inbox-list{max-height:470px;overflow:auto}
+  .inbox-row{display:block;text-align:left;width:100%;padding:13px 10px;border:0;border-bottom:1px solid var(--line);background:none;font:inherit;cursor:pointer;color:var(--ink)}.inbox-row.selected{background:#e6f0ec}.inbox-row small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}.thread-pane{min-width:0;padding:15px;background:#edf1ea;display:flex;flex-direction:column}.thread-pane .chat{flex:1;min-height:300px;max-height:420px;margin:12px 0;background:none;padding:6px}.thread-pane .bubble{overflow-wrap:anywhere}.bubble.human{background:#d5eddf;color:var(--ink);margin-left:auto;border-bottom-right-radius:4px}.message-note{display:block;font-size:11px;opacity:.8;margin-top:4px}.thread-head{display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap}.thread-head strong{overflow-wrap:anywhere}.workspace-tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}.workspace-tools input{flex:1;min-width:100px}.workspace-tools select{width:auto;max-width:100%}.pipeline{display:grid;grid-template-columns:repeat(4,minmax(155px,1fr));gap:10px;overflow:auto}.pipeline-col{background:var(--paper);border-radius:12px;padding:10px;min-height:180px}.pipeline-card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:11px;margin:10px 0;overflow-wrap:anywhere}.pipeline-card select{padding:6px;font-size:12px}.knowledge-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.knowledge-grid .card{padding:18px}.metric-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.chart-row{display:grid;grid-template-columns:85px 1fr 35px;align-items:center;gap:8px;margin:10px 0}.chart-bar{height:12px;background:var(--teal);border-radius:8px}.campaign-preview{max-width:340px;background:#e5ede1;padding:18px;border-radius:18px;white-space:pre-wrap;overflow-wrap:anywhere}
+  @media(max-width:700px){.inbox-grid{grid-template-columns:1fr}.inbox-side{border-right:0;border-bottom:1px solid var(--line)}.inbox-list{max-height:210px}.knowledge-grid,.metric-grid{grid-template-columns:1fr 1fr}.panel{padding:12px}.thread-pane .chat{min-height:240px}.pipeline{grid-template-columns:repeat(4,190px)}}
   @media(max-width:860px){.grid3,.steps,.pricing{grid-template-columns:1fr}.layout{grid-template-columns:1fr}.stats{grid-template-columns:1fr}}
 </style>
 </head>
@@ -221,11 +226,11 @@
 
 <script>
 const $ = s => document.querySelector(s);
-let MODE='login', STATE={ tenant:null, bots:[], bot:null, tab:'test' };
+let MODE='login', STATE={ tenant:null, bots:[], bot:null, tab:'inbox' };
 
 // ── industry chips on landing ──
 fetch('/api/industries').then(r=>r.json()).then(list=>{
-  $('#vchips').innerHTML = list.map(i=>`<span class="chip">${i.label}</span>`).join('');
+  $('#vchips').innerHTML = list.map(i=>`<span class="chip">${esc(i.label)}</span>`).join('');
   window.INDUSTRIES = list;
 });
 
@@ -272,7 +277,7 @@ async function loadBots(){
 function renderBotList(){
   $('#botList').innerHTML = STATE.bots.map(b=>`
     <div class="botitem ${STATE.bot&&b.id===STATE.bot.id?'active':''}" onclick="selectBot('${b.id}')">
-      <span>${b.business_name}</span><small>${b.industry}</small></div>`).join('');
+      <span>${esc(b.business_name)}</span><small>${esc(b.industry)}</small></div>`).join('');
 }
 
 function renderEmpty(){
@@ -282,11 +287,11 @@ function renderEmpty(){
 }
 
 function botForm(b){
-  const opts = (window.INDUSTRIES||[]).map(i=>`<option value="${i.key}" ${b&&b.industry===i.key?'selected':''}>${i.label}</option>`).join('');
+  const opts = (window.INDUSTRIES||[]).map(i=>`<option value="${i.key}" ${b&&b.industry===i.key?'selected':''}>${esc(i.label)}</option>`).join('');
   return `<div style="max-width:520px">
-    <div class="field"><label>Business name</label><input id="f_name" value="${b?b.business_name:''}" placeholder="Matka Chai Cafe"></div>
+    <div class="field"><label>Business name</label><input id="f_name" value="${esc(b?b.business_name:'')}" placeholder="Matka Chai Cafe"></div>
     <div class="field"><label>Industry</label><select id="f_ind">${opts}</select></div>
-    <div class="field"><label>Manager WhatsApp (for alerts)</label><input id="f_mgr" value="${b?b.manager_phone:''}" placeholder="923001234567"></div>
+    <div class="field"><label>Manager WhatsApp (for alerts)</label><input id="f_mgr" value="${esc(b?b.manager_phone:'')}" placeholder="923001234567"></div>
     <button class="btn btn-amber" onclick="${b?`saveBot('${b.id}')`:'createBot()'}">${b?'Save changes':'Create agent'}</button>
   </div>`;
 }
@@ -316,16 +321,16 @@ function renderPanel(){
   const t = STATE.tab;
   $('#panel').innerHTML = `
     <div class="tabs">
-      ${['test','leads','conversations','settings'].map(x=>`<div class="tab ${t===x?'active':''}" onclick="setTab('${x}')">${x[0].toUpperCase()+x.slice(1)}</div>`).join('')}
+      ${Object.entries({inbox:'Inbox',pipeline:'Pipeline',insights:'Insights',knowledge:'Knowledge',test:'Test agent',leads:'Leads',campaign:'Campaign draft',settings:'Settings'}).map(([x,label])=>`<button class="tab ${t===x?'active':''}" style="background:none;border-top:0;border-left:0;border-right:0;font:inherit" onclick="setTab('${x}')">${label}</button>`).join('')}
     </div><div id="tabBody"></div>`;
-  ({test:tabTest,leads:tabLeads,conversations:tabConvs,settings:tabSettings}[t])();
+  ({inbox:tabInbox,pipeline:tabPipeline,insights:tabInsights,knowledge:tabKnowledge,campaign:tabCampaign,test:tabTest,leads:tabLeads,settings:tabSettings}[t]||tabInbox)();
 }
 function setTab(t){ STATE.tab=t; renderPanel(); }
 
 // ── TAB: test console ──
 function tabTest(){
   $('#tabBody').innerHTML = `
-    <p class="muted" style="margin-bottom:12px">Chat with your agent exactly as a customer would. Replies are real (or demo if no AI key is set).</p>
+    <p class="muted" style="margin-bottom:12px">Private simulation: test your agent before launch. No WhatsApp messages, manager alerts or real leads are created.</p>
     <div class="chat" id="chat"></div>
     <div class="testbar"><input id="testIn" placeholder="Type a customer message…" onkeydown="if(event.key==='Enter')sendTest()"><button class="btn btn-teal" onclick="sendTest()">Send</button></div>`;
   window._chat=[];
@@ -333,9 +338,8 @@ function tabTest(){
 async function sendTest(){
   const v=$('#testIn').value.trim(); if(!v) return; $('#testIn').value='';
   window._chat.push({role:'user',content:v}); paintChat();
-  const d = await (await fetch(`/api/bots/${STATE.bot.id}/test`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({customer:'demo-customer',text:v})})).json();
-  window._chat.push({role:'assistant',content:d.reply}); paintChat();
-  if(d.lead){ loadStats(); }
+  const d = await (await fetch(`/api/bots/${STATE.bot.id}/test`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({history:window._chat.slice(0,-1),text:v})})).json();
+  window._chat.push({role:'assistant',content:d.reply||d.error||'Test unavailable'}); paintChat();
 }
 function paintChat(){
   const c=$('#chat'); c.innerHTML = window._chat.map(m=>`<div class="bubble ${m.role}">${esc(m.content)}</div>`).join('');
@@ -347,27 +351,81 @@ async function tabLeads(){
   const leads = await (await fetch(`/api/bots/${STATE.bot.id}/leads`)).json();
   $('#tabBody').innerHTML = leads.length ? leads.map(l=>`
     <div class="lead-row">
-      <div><span class="badge ${l.type}">${l.type}</span> <b>${l.customer}</b><div class="muted">${esc(l.detail||'')}</div></div>
+      <div><span class="badge ${esc(l.type)}">${esc(l.type)}</span> <b>${esc(l.customer)}</b><div class="muted">${esc(l.detail||'')}</div></div>
       <div style="text-align:right"><div class="muted" style="font-size:12px">${new Date(l.created_at).toLocaleString()}</div>
       ${l.status==='new'?`<button class="btn btn-ghost btn-sm" onclick="handle('${l.id}')">Mark handled</button>`:'<span class="muted">✓ handled</span>'}</div>
     </div>`).join('') : '<p class="muted">No leads yet — try the test console.</p>';
 }
-async function handle(id){ await fetch('/api/leads/'+id+'/handled',{method:'POST'}); tabLeads(); }
+async function handle(id){ try{await request('/api/leads/'+id+'/handled','POST');tabLeads()}catch(e){alert(e.message)} }
 
-// ── TAB: conversations ──
-async function tabConvs(){
-  const cs = await (await fetch(`/api/bots/${STATE.bot.id}/conversations`)).json();
-  $('#tabBody').innerHTML = cs.length ? cs.map(c=>`
-    <div class="conv-row" onclick="openConv('${c.id}')" style="cursor:pointer">
-      <div><b>${c.customer}</b><div class="muted">${esc(c.last_msg||'')}</div></div>
-      <div class="muted" style="font-size:12px">${new Date(c.updated_at).toLocaleString()}</div>
-    </div>`).join('') : '<p class="muted">No conversations yet.</p>';
+// Unified workspace adapted from the Claude.Maya inbox/pipeline design.
+let inbox={bot:null,selected:null,filter:'all',search:'',items:[],generation:0};
+async function request(path,method='GET',body){
+ const r=await fetch(path,{method,headers:body===undefined?{}:{'Content-Type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});
+ const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Request failed');return d;
 }
-async function openConv(id){
-  const d = await (await fetch(`/api/bots/${STATE.bot.id}/conversations/${id}`)).json();
-  $('#tabBody').innerHTML = `<button class="btn btn-ghost btn-sm" onclick="tabConvs()">← back</button>
-    <div class="chat" style="margin-top:14px;max-height:480px">${d.messages.map(m=>`<div class="bubble ${m.role}">${esc(m.content)}</div>`).join('')}</div>`;
+const botPath=()=>'/api/bots/'+encodeURIComponent(STATE.bot.id);
+function still(bot,tab){return STATE.bot?.id===bot&&STATE.tab===tab}
+function time(v){return v?new Date(v).toLocaleString():''}
+function label(c){return c.taken_over?'Human handling':c.needs_human?'Needs you':c.tag?'Lead · '+c.tag:'AI'}
+function paintInbox(){
+ const el=$('#inboxList');if(!el)return;
+ const list=inbox.items.filter(c=>(inbox.filter==='all'||inbox.filter==='attention'&&(c.needs_human||c.taken_over)||inbox.filter==='lead'&&c.tag)&&[c.customer,c.last_msg].join(' ').toLowerCase().includes(inbox.search.toLowerCase()));
+ el.replaceChildren();
+ for(const c of list){const b=document.createElement('button');b.type='button';b.className='inbox-row'+(inbox.selected===c.id?' selected':'');b.innerHTML='<strong>'+esc(c.customer)+'</strong><small>'+esc(c.last_msg||'')+'</small><span class="badge">'+esc(label(c))+'</span><small>'+esc(time(c.updated_at))+'</small>';b.onclick=()=>{inbox.selected=c.id;paintInbox();renderThread()};el.append(b)}
+ if(!list.length)el.textContent='No matching conversations.';
 }
+async function tabInbox(){
+ const bot=STATE.bot.id;
+ if(inbox.bot!==bot)inbox={bot,selected:null,filter:'all',search:'',items:[],generation:0};
+ $('#tabBody').innerHTML='<div class="workspace-tools"><b>WhatsApp inbox</b><button class="btn btn-ghost btn-sm" id="refreshInbox">Refresh</button></div><div class="inbox-grid"><aside class="inbox-side"><input id="inboxSearch" placeholder="Search messages or numbers" aria-label="Search conversations"><select id="inboxFilter" style="margin:8px 0" aria-label="Filter conversations"><option value="all">All conversations</option><option value="attention">Needs attention</option><option value="lead">Leads</option></select><div class="inbox-list" id="inboxList"></div></aside><section class="thread-pane" id="threadPane"><p class="muted">Select a conversation.</p></section></div>';
+ $('#inboxSearch').value=inbox.search;$('#inboxFilter').value=inbox.filter;
+ $('#inboxSearch').oninput=e=>{inbox.search=e.target.value;paintInbox()};$('#inboxFilter').onchange=e=>{inbox.filter=e.target.value;paintInbox()};$('#refreshInbox').onclick=()=>refreshInbox(true);
+ await refreshInbox(true);
+}
+async function refreshInbox(force=false){
+ if(STATE.tab!=='inbox'||!$('#inboxList'))return;
+ const bot=STATE.bot.id;try{
+ const cs=await request(botPath()+'/conversations');if(!still(bot,'inbox'))return;
+ inbox.items=cs.filter(c=>c.customer!=='demo-customer'&&!c.simulated);
+ if(!inbox.items.some(c=>c.id===inbox.selected))inbox.selected=inbox.items[0]?.id||null;
+ paintInbox();if(force||document.activeElement?.id!=='manualText'&&!$('#manualText')?.value)await renderThread();
+ }catch(e){if(still(bot,'inbox'))$('#inboxList').textContent=e.message}
+}
+async function renderThread(){
+ const bot=STATE.bot.id, id=inbox.selected, generation=++inbox.generation, pane=$('#threadPane');if(!pane)return;
+ if(!id){pane.textContent='No real WhatsApp conversations yet. Connect a number in Settings or use the private test console.';return}
+ try{
+ const path=botPath()+'/conversations/'+encodeURIComponent(id),d=await request(path);
+ if(!still(bot,'inbox')||id!==inbox.selected||generation!==inbox.generation)return;
+ const c=d.conversation,open=c.last_inbound_at&&Date.now()-c.last_inbound_at<86400000;
+ pane.innerHTML='<div class="thread-head"><div><strong>'+esc(c.customer)+'</strong><div class="muted">'+esc(label(c))+'</div></div><button class="btn btn-'+(c.taken_over?'ghost':'teal')+' btn-sm" id="takeover">'+(c.taken_over?'Resume AI':'Take over')+'</button></div><div class="chat" id="liveThread">'+d.messages.map(m=>'<div class="bubble '+(['user','assistant','human'].includes(m.role)?m.role:'assistant')+'">'+esc(m.content)+'<span class="message-note">'+(m.role==='human'?'Human':m.role==='assistant'?'AI':'Customer')+' · '+esc(time(m.created_at))+(m.delivery==='failed'?' · Not sent':m.delivery==='accepted'?' · Accepted by Meta':'')+'</span></div>').join('')+'</div><p class="muted" id="replyNotice">'+(c.taken_over?(open?'You are in control.':'24-hour reply window closed; an approved template is required.'):'Take over before replying manually.')+'</p><div class="testbar"><input id="manualText" maxlength="4096" aria-label="Manual message" placeholder="Write a reply…" '+(c.taken_over&&open?'':'disabled')+'><button class="btn btn-teal btn-sm" id="manualSend" '+(c.taken_over&&open?'':'disabled')+'>Send</button></div>';
+ $('#liveThread').scrollTop=$('#liveThread').scrollHeight;
+ $('#takeover').onclick=async()=>{try{$('#takeover').disabled=true;await request(path+'/takeover','PUT',{taken_over:!c.taken_over});await refreshInbox(true)}catch(e){if(still(bot,'inbox')){$('#replyNotice').textContent=e.message;$('#takeover').disabled=false}}};
+ $('#manualSend').onclick=async()=>{const text=$('#manualText').value.trim();if(!text)return;const button=$('#manualSend');button.disabled=true;try{await request(path+'/reply','POST',{text});if(still(bot,'inbox')&&id===inbox.selected){$('#manualText').value='';await refreshInbox(true)}}catch(e){if(still(bot,'inbox')&&id===inbox.selected)$('#replyNotice').textContent=e.message}finally{button.disabled=false}};
+ }catch(e){if(still(bot,'inbox')&&generation===inbox.generation)pane.textContent=e.message}
+}
+async function workspaceView(tab,render){
+ const bot=STATE.bot.id;$('#tabBody').textContent='Loading…';
+ try{const d=await request(botPath()+'/workspace');if(still(bot,tab))render(d)}catch(e){if(still(bot,tab))$('#tabBody').textContent=e.message}
+}
+function tabPipeline(){return workspaceView('pipeline',d=>{
+ const area=$('#tabBody');area.innerHTML='<div class="workspace-tools"><h3>Business pipeline</h3><span class="muted">Stages are confirmed by your team, never invented by AI.</span></div><div class="pipeline" id="pipelineGrid"></div>';
+ for(const col of d.columns){const section=document.createElement('section');section.className='pipeline-col';section.innerHTML='<b>'+esc(col.label)+' · '+col.items.length+'</b>';for(const c of col.items){const card=document.createElement('article');card.className='pipeline-card';card.innerHTML='<b>'+esc(c.customer)+'</b><p class="muted">'+esc(c.last_msg)+'</p><span class="badge">'+esc(label(c))+'</span>';const select=document.createElement('select');select.setAttribute('aria-label','Move conversation to stage');for(const stage of d.columns){const o=document.createElement('option');o.value=stage.index;o.textContent=stage.label;o.selected=stage.index===col.index;select.append(o)}select.onchange=async()=>{try{await request(botPath()+'/conversations/'+encodeURIComponent(c.id)+'/stage','PUT',{stage:Number(select.value)});tabPipeline()}catch(e){alert(e.message);select.value=col.index}};card.append(select);section.append(card)}$('#pipelineGrid').append(section)}
+})}
+function tabInsights(){return workspaceView('insights',d=>{
+ const m=d.metrics,values=[['Conversations',m.conversations],['Needs attention',m.needs_attention],['Inbound messages · 7 days',m.inbound],['AI replies accepted · 7 days',m.ai_replies],['Human replies accepted · 7 days',m.human_replies],['Leads · 7 days',m.leads]];
+ $('#tabBody').innerHTML='<h3>Actual activity</h3><p class="muted" style="margin:8px 0 16px">From recorded conversations; no estimated sales or demo data. Accepted by Meta does not mean read or delivered.</p><div class="metric-grid">'+values.map(([k,v])=>'<div class="stat"><div class="v">'+v+'</div><div class="k">'+esc(k)+'</div></div>').join('')+'</div><h3 style="margin:20px 0">Incoming messages · UTC</h3>'+m.days.map(day=>'<div class="chart-row"><small>'+esc(day.date.slice(5))+'</small><div style="background:var(--paper);border-radius:8px"><div class="chart-bar" style="width:'+(100*day.inbound/Math.max(1,...m.days.map(x=>x.inbound)))+'%"></div></div><b>'+day.inbound+'</b></div>').join('');
+})}
+function tabKnowledge(){return workspaceView('knowledge',d=>{
+ $('#tabBody').innerHTML='<h3>Teach your agent</h3><p class="muted" style="margin:8px 0 16px">Enter verified business facts only. Changes apply to the next AI reply. No example prices are inserted.</p><div class="knowledge-grid">'+d.knowledgeLabels.map((k,i)=>'<section class="card"><label for="knowledge'+i+'">'+esc(k)+'</label><textarea rows="6" maxlength="3000" id="knowledge'+i+'">'+esc(STATE.bot.knowledge?.[i]||'')+'</textarea></section>').join('')+'</div><button class="btn btn-teal" style="margin-top:14px" id="saveKnowledge">Save knowledge</button><p id="knowledgeStatus" class="muted" role="status"></p>';
+ $('#saveKnowledge').onclick=async()=>{try{STATE.bot=await request(botPath()+'/knowledge','PUT',{knowledge:[0,1,2,3].map(i=>$('#knowledge'+i).value)});$('#knowledgeStatus').textContent='Knowledge saved.'}catch(e){$('#knowledgeStatus').textContent=e.message}};
+})}
+function tabCampaign(){
+ $('#tabBody').innerHTML='<h3>Campaign draft & preview</h3><p class="muted" style="margin:8px 0 16px">Preview only. No messages are queued or sent. Sending requires approved templates, recipient opt-in, billing and Meta verification.</p><label for="campaignText">Draft message</label><textarea id="campaignText" rows="5" maxlength="1024" placeholder="Write a campaign draft…"></textarea><h3 style="margin:18px 0 10px">WhatsApp preview</h3><div class="campaign-preview" id="campaignPreview">Your message appears here.</div>';
+ $('#campaignText').oninput=e=>{$('#campaignPreview').textContent=e.target.value||'Your message appears here.'};
+}
+setInterval(()=>{if(!document.hidden&&STATE.bot&&STATE.tab==='inbox'&&$('#inboxList'))refreshInbox()},12000);
 
 // ── TAB: settings ──
 function tabSettings(){
@@ -384,30 +442,23 @@ function tabSettings(){
     </div>
     <hr style="border:none;border-top:1px solid var(--line);margin:24px 0">
     <h3 style="font-family:Fraunces;font-size:20px;margin-bottom:6px">Connect WhatsApp</h3>
-    <p class="muted" style="margin-bottom:12px">For SaaS onboarding, use the guided Meta Embedded Signup button. Manual fields are still available as backup.</p>
+    <p class="muted" style="margin-bottom:12px">Connect through a verified Meta Embedded Signup configuration.</p>
     <div class="card" style="box-shadow:none;margin-bottom:16px;background:var(--paper)">
       <h3 style="font-family:Fraunces;font-size:18px;margin-bottom:8px">Guided setup for clients</h3>
-      <p class="muted" style="margin-bottom:12px">This opens Meta's official flow so a business can connect its own WhatsApp Business account to LetsMaya.</p>
+      <p class="muted" style="margin-bottom:12px">New connections are paused until the modern Meta integration is verified. Existing WhatsApp connections are retained.</p>
       <button class="btn btn-teal btn-sm" onclick="connectWhatsAppEmbedded()">Connect WhatsApp with Meta</button>
       <p id="waStatus" class="muted" style="margin-top:10px;font-size:13px">
-        Status: ${b.meta_embedded_status||'not connected'} ${b.meta_phone_id?`· Phone ID: ${esc(b.meta_phone_id)}`:''}
+        Status: ${esc(b.meta_embedded_status||'not connected')} ${b.meta_phone_id?`· Phone ID: ${esc(b.meta_phone_id)}`:''}
       </p>
     </div>
-    <details>
-      <summary style="cursor:pointer;font-weight:700;margin-bottom:12px">Manual Meta Cloud API settings</summary>
-      <p class="muted" style="margin-bottom:12px">Use this only if a customer gives you Meta details manually.</p>
-      <div class="field"><label>Phone Number ID</label><input id="f_pid" value="${b.meta_phone_id||''}"></div>
-      <div class="field"><label>Access Token</label><input id="f_tok" value="${b.meta_token||''}" type="password"></div>
-      <div class="field"><label>Webhook Verify Token</label><input id="f_vt" value="${b.meta_verify_token||''}" placeholder="letsmaya_verify_123"></div>
-      <button class="btn btn-amber btn-sm" onclick="saveMeta()">Save manual connection</button>
-    </details>
+    <p class="muted">Stored WhatsApp credentials are never displayed. ${b.has_meta_token?'A credential is saved; live connectivity is not implied.':'No access token saved.'}</p>
     <p class="muted" style="margin-top:12px;font-size:13px">Webhook URL: <code>${location.origin}/webhook</code></p>`;
 }
 async function saveBot(id){
   await fetch('/api/bots/'+id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({business_name:$('#f_name').value.trim(),industry:$('#f_ind').value,manager_phone:$('#f_mgr').value.trim()})});
   await selectBot(id);
 }
-async function savePrompt(){ await put({system_prompt:$('#f_prompt').value}); alert('Saved'); }
+async function savePrompt(){try{await put({system_prompt:$('#f_prompt').value});alert('Saved')}catch(e){alert(e.message)}}
 async function resetPrompt(){ await fetch(`/api/bots/${STATE.bot.id}/reset-prompt`,{method:'POST'}); await selectBot(STATE.bot.id); }
 
 async function getMetaConfig(){
@@ -443,7 +494,7 @@ window.addEventListener('message', (event)=>{
 });
 async function connectWhatsAppEmbedded(){
   const cfg = await getMetaConfig();
-  if(!cfg.ready) return alert('Meta app config is missing on the server. Add META_APP_ID and META_CONFIG_ID in Railway.');
+  if(!cfg.ready) return alert('New connections are paused until the verified Meta Embedded Signup upgrade is ready. Existing connections are unchanged.');
   const status = document.getElementById('waStatus');
   if(status) status.textContent = 'Opening Meta Embedded Signup...';
   await loadFacebookSdk(cfg.appId, cfg.apiVersion);
@@ -474,14 +525,13 @@ async function connectWhatsAppEmbedded(){
     config_id: cfg.configId,
     response_type: 'code',
     override_default_response_type: true,
-    extras: { setup: {}, featureType: 'only_waba_sharing', sessionInfoVersion: 3 }
+    extras: { setup: {} }
   });
 }
 
-async function saveMeta(){ await put({meta_phone_id:$('#f_pid').value.trim(),meta_token:$('#f_tok').value.trim(),meta_verify_token:$('#f_vt').value.trim()}); alert('Connection saved'); }
-async function put(fields){ STATE.bot = await (await fetch('/api/bots/'+STATE.bot.id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(fields)})).json(); }
+async function put(fields){ STATE.bot = await request(botPath(),'PUT',fields); }
 
-function esc(s){ return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function esc(s){ return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 // auto-enter dashboard if already logged in
 fetch('/api/me').then(r=>{ if(r.ok) enterDash(); });

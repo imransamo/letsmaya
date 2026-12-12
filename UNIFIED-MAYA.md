@@ -1,0 +1,9 @@
+# Unified Maya workspace
+
+Canonical runtime: `whatsapp-saas/` — this is what Railway deploys. Do not deploy the historical root copy or claude.Maya as separate customer products.
+
+Merged from Claude.Maya: two-pane inbox, conversation-level human takeover, manual reply (24-hour window, accepted Meta response required), per-industry pipeline, actual activity analytics, structured business knowledge, dental and banking presets, and campaign preview. Existing industry presets, multi-agent accounts, data format, AI provider fallback and WhatsApp Cloud API routing retained. No fabricated seed conversations or simulated sales metrics are imported.
+
+Security fixes: tenant-scoped lead actions, token redaction, signed incoming webhooks, duplicate number rejection, isolated simulation, atomic JSON file saves, message-ID deduplication, explicit reply status. New manual credential changes and the legacy Embedded Signup are deliberately disabled until verified current Meta integration is completed; existing credentials remain in the existing store. This is a staging branch, not a completed secure public SaaS. Existing plaintext credentials require encryption and rotation planning; PostgreSQL/Supabase migration, email verification, durable queue/outbox, rate limits, deletion/revocation, approved templates, consent and billing are separate milestones. No live Meta requests in automated tests. Back up /data and confirm DB_PATH before deploying. Confirm configured META_APP_SECRET matches existing webhook before rollout. Campaign preview is local only and never sends. Calling is not ported because the original was a toggle without a calling backend.
+
+Tests: `cd whatsapp-saas && npm ci && npm test`. CI also syntax-checks frontend script. The production deployment is unchanged until reviewed.

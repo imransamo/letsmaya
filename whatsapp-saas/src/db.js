@@ -152,9 +152,9 @@ const Leads = {
     l.status = "handled"; save();return true;
   },
   stats(bot_id) {
-    const ls = store.leads.filter((l) => l.bot_id === bot_id);
-    const today = ls.filter((l) => l.created_at > now() - 86400000).length;
-    const convs = store.conversations.filter((c) => c.bot_id === bot_id).length;
+    const ls = store.leads.filter((l) => l.bot_id === bot_id && l.customer!=="demo-customer");
+    const today = ls.filter((l) => l.customer!=="demo-customer" && l.created_at > now() - 86400000).length;
+    const convs = store.conversations.filter((c) => c.bot_id === bot_id && c.customer!=="demo-customer" && !c.simulated).length;
     return { total: ls.length, today, conversations: convs };
   },
 };

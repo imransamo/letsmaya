@@ -231,15 +231,16 @@ app.put("/api/bots/:botId/knowledge",auth,ownBot,(req,res)=>{try{res.json(public
 function ownedConversation(req,res,next){const c=Conversations.byId(req.params.convId);if(!c||c.bot_id!==req.bot.id||c.tenant_id!==req.tenant.id||c.customer==="demo-customer")return res.status(404).json({error:"Conversation not found"});req.conv=c;next()}
 app.put("/api/bots/:botId/conversations/:convId/takeover",auth,ownBot,ownedConversation,(req,res)=>{if(typeof req.body?.taken_over!=="boolean")return res.status(400).json({error:"Choose takeover state"});res.json(Conversations.update(req.conv.id,{taken_over:req.body.taken_over,needs_human:req.body.taken_over?false:req.conv.needs_human}))});
 app.put("/api/bots/:botId/conversations/:convId/stage",auth,ownBot,ownedConversation,(req,res)=>{const stage=req.body?.stage;if(!Number.isInteger(stage)||stage<0||stage>3)return res.status(400).json({error:"Invalid stage"});res.json(Conversations.update(req.conv.id,{pipeline_stage:stage}))});
+const manualSends=new Set();
 app.post("/api/bots/:botId/conversations/:convId/reply",auth,ownBot,ownedConversation,async(req,res)=>{
  const c=req.conv,bot=req.bot,text=typeof req.body?.text==="string"?req.body.text.trim():"";
  if(!text||text.length>4096)return res.status(400).json({error:"Enter a message (max 4096 characters)"});
  if(!c.taken_over)return res.status(409).json({error:"Take over this conversation before replying"});
  if(!c.last_inbound_at||Date.now()-c.last_inbound_at>=24*3600000)return res.status(409).json({error:"Customer service window closed. An approved template is required."});
  if(!bot.meta_phone_id||!bot.meta_token||!Bots.phoneAvailable(bot.id,bot.meta_phone_id))return res.status(409).json({error:"WhatsApp connection unavailable"});
- if(c.sending)return res.status(409).json({error:"A reply is already being sent"});
- c.sending=true;
- try{const sent=await sendWhatsApp(bot,c.customer,text);if(!sent?.messages?.[0]?.id)throw Error("Not accepted");Messages.add(c.id,bot.id,"human",text,{delivery:"accepted"});Conversations.touch(c.id,text.slice(0,120));res.json({ok:true})}catch{res.status(502).json({error:"Meta did not confirm the reply. Check the connection before retrying."})}finally{delete c.sending}
+ if(manualSends.has(c.id))return res.status(409).json({error:"A reply is already being sent"});
+ manualSends.add(c.id);
+ try{const sent=await sendWhatsApp(bot,c.customer,text);if(!sent?.messages?.[0]?.id)throw Error("Not accepted");Messages.add(c.id,bot.id,"human",text,{delivery:"accepted"});Conversations.touch(c.id,text.slice(0,120));res.json({ok:true})}catch{res.status(502).json({error:"Meta did not confirm the reply. Check the connection before retrying."})}finally{manualSends.delete(c.id)}
 });
 
 // ─── Meta Embedded Signup config for SaaS onboarding ─────────────────────────
@@ -249,77 +250,11 @@ app.get("/api/meta/app-config", auth, (_req, res) => {
     configId: META_CONFIG_ID,
     apiVersion: META_API_VERSION,
     redirectUri: `${PUBLIC_BASE_URL}/auth/facebook/callback`,
-    ready: Boolean(META_APP_ID && META_CONFIG_ID && META_APP_SECRET),
+    ready: false, // Legacy Embedded Signup is disabled pending the verified v4+ integration.
   });
 });
 
-app.post("/api/bots/:botId/embedded-signup", auth, ownBot, async (req, res) => {
-  try {
-    const { code, phone_number_id, waba_id, business_id, signup_payload } = req.body || {};
-    if (!code) return res.status(400).json({ error: "Missing authorization code from Meta Embedded Signup." });
-    if (!META_APP_SECRET) return res.status(500).json({ error: "META_APP_SECRET is not set in Railway variables." });
-
-    const tokenParams = new URLSearchParams({
-      client_id: META_APP_ID,
-      client_secret: META_APP_SECRET,
-      code,
-    });
-    const tokenRes = await fetch(`https://graph.facebook.com/${META_API_VERSION}/oauth/access_token?${tokenParams}`);
-    const tokenData = await tokenRes.json().catch(() => ({}));
-    if (!tokenRes.ok || !tokenData.access_token) {
-      const msg = tokenData?.error?.message || "Could not exchange Meta code for access token.";
-      return res.status(400).json({ error: msg });
-    }
-
-    const accessToken = tokenData.access_token;
-    let wabaId = waba_id || signup_payload?.data?.waba_id || signup_payload?.waba_id || "";
-    let phoneId = phone_number_id || signup_payload?.data?.phone_number_id || signup_payload?.phone_number_id || "";
-    const businessId = business_id || signup_payload?.data?.business_id || signup_payload?.business_id || "";
-
-    let subscribeStatus = "not_attempted";
-    if (wabaId) {
-      try {
-        await graphFetch(`/${wabaId}/subscribed_apps`, { method: "POST", accessToken });
-        subscribeStatus = "subscribed";
-      } catch (e) {
-        subscribeStatus = `subscribe_failed: ${e.message}`;
-        console.warn("WABA subscribe failed", e.message);
-      }
-    }
-
-    if (!phoneId && wabaId) {
-      try {
-        const phones = await graphFetch(`/${wabaId}/phone_numbers`, { accessToken });
-        phoneId = phones?.data?.[0]?.id || "";
-      } catch (e) {
-        console.warn("Could not fetch phone numbers", e.message);
-      }
-    }
-
-    const updated = Bots.update(req.bot.id, {
-      meta_phone_id: phoneId || req.bot.meta_phone_id,
-      meta_token: accessToken,
-      meta_verify_token: req.bot.meta_verify_token || DEFAULT_VERIFY_TOKEN,
-      meta_waba_id: wabaId,
-      meta_business_id: businessId,
-      meta_embedded_status: phoneId ? "connected" : "token_saved_no_phone_id",
-      meta_onboarded_at: new Date().toISOString(),
-      meta_subscribe_status: subscribeStatus,
-    });
-
-    res.json({
-      ok: true,
-      bot: publicBot(updated),
-      phone_number_id: phoneId,
-      waba_id: wabaId,
-      business_id: businessId,
-      subscribeStatus,
-    });
-  } catch (e) {
-    console.error("embedded signup error", e);
-    res.status(500).json({ error: e.message || "Embedded signup failed." });
-  }
-});
+app.post("/api/bots/:botId/embedded-signup",auth,ownBot,(_req,res)=>res.status(503).json({error:"New WhatsApp connections are paused pending verified Meta Embedded Signup configuration. Existing connections are unchanged."}));
 
 // ─── Test console: simulate a customer message (no WhatsApp needed) ────────────
 app.post("/api/bots/:botId/test", auth, ownBot, async (req, res) => {

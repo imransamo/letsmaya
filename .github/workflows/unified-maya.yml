@@ -1,0 +1,22 @@
+name: Unified Maya regression
+on:
+  pull_request:
+  push:
+    branches: [feat/unified-maya-workspace]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: whatsapp-saas
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: node --check src/server.js && node --check src/db.js && node --check src/engine.js && node --check src/workspace.js && node --check src/templates.js
+      - run: node -e "const fs=require('fs'),vm=require('vm');const html=fs.readFileSync('public/index.html','utf8');for(const m of html.matchAll(/<script>([\\s\\S]*?)<\\/script>/g))new vm.Script(m[1]);"
+      - run: npm test
