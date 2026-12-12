@@ -248,11 +248,12 @@ app.post("/api/bots/:botId/conversations/:convId/reply",auth,ownBot,ownedConvers
 // ─── Meta Embedded Signup config for SaaS onboarding ─────────────────────────
 // Default closed. Explicit pilot email + pilot number prevents accidental onboarding.
 const pilotEmails=new Set((process.env.META_PILOT_EMAILS||'').toLowerCase().split(',').map(x=>x.trim()).filter(Boolean));
+const pilotTenants=new Set((process.env.META_PILOT_TENANT_IDS||'').split(',').map(x=>x.trim()).filter(Boolean));
 const pilotPhones=new Set((process.env.META_PILOT_PHONES||'').split(',').map(x=>x.replace(/\D/g,'')).filter(x=>/^\d{7,15}$/.test(x)));
 const pilotVersion=process.env.META_PILOT_API_VERSION||'';
 const attempts=new Map();
 function pilotReady(req){
- return process.env.META_PILOT_ENABLED==='true'&&validMetaId(process.env.META_APP_ID)&&validMetaId(process.env.META_CONFIG_ID)&&!!META_APP_SECRET&&/^v\d+\.\d+$/.test(pilotVersion)&&pilotPhones.size>0&&credentialKeyReady()&&pilotEmails.has(String(Tenants.byId(req.tenant.id)?.email||'').toLowerCase());
+ return process.env.META_PILOT_ENABLED==='true'&&validMetaId(process.env.META_APP_ID)&&validMetaId(process.env.META_CONFIG_ID)&&!!META_APP_SECRET&&/^v\d+\.\d+$/.test(pilotVersion)&&pilotPhones.size>0&&credentialKeyReady()&&pilotTenants.has(req.tenant.id)&&pilotEmails.has(String(Tenants.byId(req.tenant.id)?.email||'').toLowerCase());
 }
 app.get('/api/meta/app-config',auth,(req,res)=>res.json({appId:META_APP_ID,configId:META_CONFIG_ID,apiVersion:pilotVersion,ready:pilotReady(req)}));
 app.post('/api/bots/:botId/embedded-signup/start',auth,ownBot,(req,res)=>{
