@@ -12,15 +12,19 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const path = require("path");
 
-const { Tenants, Bots, Conversations, Messages, Leads, flush } = require("./db");
-const { buildPrompt, listIndustries } = require("./templates");
-const { handleInbound, parseMetaWebhook } = require("./engine");
+const { Tenants, Bots, Conversations, Messages, Leads, flush, store } = require("./db");
+const crypto = require("node:crypto");
+const { publicBot,cleanKnowledge,snapshot } = require("./workspace");
+const { buildPrompt, listIndustries, TEMPLATES } = require("./templates");
+const { handleInbound, parseMetaWebhook, sendWhatsApp, simulate } = require("./engine");
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
 const app = express();
-app.use(express.json({ limit: "1mb" }));
+app.set("trust proxy",1);
+app.use(express.json({ limit: "1mb", verify:(req,res,buf)=>{if(req.originalUrl.split("?")[0]==="/webhook")req.rawBody=Buffer.from(buf)} }));
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
+app.use((req,res,next)=>{if(req.path.startsWith("/api/")){res.set("Cache-Control","no-store");if(!["GET","HEAD","OPTIONS"].includes(req.method)&&req.get("Origin")&&req.get("Origin")!==PUBLIC_BASE_URL)return res.status(403).json({error:"Invalid origin"});}next()});
 app.use(express.static(path.join(__dirname, "..", "public")));
 
 // ─── Auth helpers ─────────────────────────────────────────────────────────────
@@ -32,6 +36,7 @@ function auth(req, res, next) {
   if (!token) return res.status(401).json({ error: "not logged in" });
   try {
     req.tenant = jwt.verify(token, JWT_SECRET);
+    if(!Tenants.byId(req.tenant.id))return res.status(401).json({error:"Session expired"});
     next();
   } catch {
     res.status(401).json({ error: "invalid session" });
@@ -156,7 +161,7 @@ app.post("/api/signup", async (req, res) => {
   if (Tenants.byEmail(email)) return res.status(409).json({ error: "email already registered" });
   const hash = await bcrypt.hash(password, 10);
   const tenant = Tenants.create({ name, email, password_hash: hash });
-  res.cookie("token", sign(tenant), { httpOnly: true, sameSite: "lax", maxAge: 2592000000 });
+  res.cookie("token", sign(tenant), { httpOnly: true, sameSite: "lax", secure:process.env.NODE_ENV==="production"||req.secure, maxAge: 2592000000 });
   res.json({ ok: true, tenant: { id: tenant.id, name: tenant.name, email: tenant.email } });
 });
 
@@ -165,7 +170,7 @@ app.post("/api/login", async (req, res) => {
   const tenant = email && Tenants.byEmail(email);
   if (!tenant || !(await bcrypt.compare(password || "", tenant.password_hash)))
     return res.status(401).json({ error: "wrong email or password" });
-  res.cookie("token", sign(tenant), { httpOnly: true, sameSite: "lax", maxAge: 2592000000 });
+  res.cookie("token", sign(tenant), { httpOnly: true, sameSite: "lax", secure:process.env.NODE_ENV==="production"||req.secure, maxAge: 2592000000 });
   res.json({ ok: true, tenant: { id: tenant.id, name: tenant.name, email: tenant.email } });
 });
 
@@ -178,28 +183,34 @@ app.get("/api/me", auth, (req, res) => {
 // ─── Bots: create / list / read / update ──────────────────────────────────────
 app.post("/api/bots", auth, (req, res) => {
   const { business_name, industry, greeting, language, manager_phone } = req.body || {};
-  if (!business_name || !industry) return res.status(400).json({ error: "business_name and industry required" });
+  if (typeof business_name!=="string"||!business_name.trim()||business_name.length>100||!Object.hasOwn(TEMPLATES,industry)) return res.status(400).json({ error: "Valid business name and industry required" });
   const system_prompt = buildPrompt(industry, { business_name });
   const bot = Bots.create({
     tenant_id: req.tenant.id, business_name, industry, system_prompt,
     greeting: greeting || "", language: language || "auto", manager_phone: manager_phone || "",
   });
-  res.json(bot);
+  res.json(publicBot(bot));
 });
 
-app.get("/api/bots", auth, (req, res) => res.json(Bots.byTenant(req.tenant.id)));
+app.get("/api/bots", auth, (req, res) => res.json(Bots.byTenant(req.tenant.id).map(publicBot)));
 
-app.get("/api/bots/:botId", auth, ownBot, (req, res) => res.json(req.bot));
+app.get("/api/bots/:botId", auth, ownBot, (req, res) => res.json(publicBot(req.bot)));
 
 app.put("/api/bots/:botId", auth, ownBot, (req, res) => {
-  const updated = Bots.update(req.bot.id, req.body || {});
-  res.json(updated);
+  const b=req.body||{}, fields={};
+  for(const k of ["business_name","system_prompt","greeting","language","manager_phone"])if(typeof b[k]==="string")fields[k]=b[k].slice(0,k==="system_prompt"?20000:500);
+  if(Object.hasOwn(TEMPLATES,b.industry))fields.industry=b.industry;
+  if(b.active===0||b.active===1)fields.active=b.active;
+  // Do not allow ordinary updates to overwrite Meta credentials or connection state.
+  if(["meta_phone_id","meta_token","meta_verify_token"].some(k=>k in b))return res.status(400).json({error:"Manual Meta connection requires a verified setup; use guided connection."});
+  const updated=Bots.update(req.bot.id,fields);
+  res.json(publicBot(updated));
 });
 
 // Regenerate the system prompt from the industry template (after editing name etc.)
 app.post("/api/bots/:botId/reset-prompt", auth, ownBot, (req, res) => {
   const system_prompt = buildPrompt(req.bot.industry, { business_name: req.bot.business_name });
-  res.json(Bots.update(req.bot.id, { system_prompt }));
+  res.json(publicBot(Bots.update(req.bot.id, { system_prompt })));
 });
 
 // ─── Dashboard data: stats, conversations, leads ──────────────────────────────
@@ -208,11 +219,28 @@ app.get("/api/bots/:botId/conversations", auth, ownBot, (req, res) => res.json(C
 app.get("/api/bots/:botId/conversations/:convId", auth, ownBot, (req, res) => {
   const conv = Conversations.byId(req.params.convId);
   if (!conv || conv.bot_id !== req.bot.id) return res.status(404).json({ error: "not found" });
-  res.json({ conversation: conv, messages: Messages.history(conv.id, 100) });
+  res.json({ conversation: conv, messages: Messages.thread(conv.id, 100) });
 });
 app.get("/api/bots/:botId/leads", auth, ownBot, (req, res) => res.json(Leads.byBot(req.bot.id)));
-app.post("/api/leads/:id/handled", auth, (req, res) => { Leads.markHandled(req.params.id); res.json({ ok: true }); });
+app.post("/api/leads/:id/handled", auth, (req, res) => { if(!Leads.markHandled(req.params.id,req.tenant.id))return res.status(404).json({error:"Not found"});res.json({ ok: true }); });
 
+
+// ─── Unified operator workspace (real data only) ──────────────────────────
+app.get("/api/bots/:botId/workspace",auth,ownBot,(req,res)=>res.json(snapshot(req.bot,store.conversations,store.messages,store.leads)));
+app.put("/api/bots/:botId/knowledge",auth,ownBot,(req,res)=>{try{res.json(publicBot(Bots.update(req.bot.id,{knowledge:cleanKnowledge(req.body?.knowledge)})))}catch(e){res.status(400).json({error:e.message})}});
+function ownedConversation(req,res,next){const c=Conversations.byId(req.params.convId);if(!c||c.bot_id!==req.bot.id||c.tenant_id!==req.tenant.id||c.customer==="demo-customer")return res.status(404).json({error:"Conversation not found"});req.conv=c;next()}
+app.put("/api/bots/:botId/conversations/:convId/takeover",auth,ownBot,ownedConversation,(req,res)=>{if(typeof req.body?.taken_over!=="boolean")return res.status(400).json({error:"Choose takeover state"});res.json(Conversations.update(req.conv.id,{taken_over:req.body.taken_over,needs_human:req.body.taken_over?false:req.conv.needs_human}))});
+app.put("/api/bots/:botId/conversations/:convId/stage",auth,ownBot,ownedConversation,(req,res)=>{const stage=req.body?.stage;if(!Number.isInteger(stage)||stage<0||stage>3)return res.status(400).json({error:"Invalid stage"});res.json(Conversations.update(req.conv.id,{pipeline_stage:stage}))});
+app.post("/api/bots/:botId/conversations/:convId/reply",auth,ownBot,ownedConversation,async(req,res)=>{
+ const c=req.conv,bot=req.bot,text=typeof req.body?.text==="string"?req.body.text.trim():"";
+ if(!text||text.length>4096)return res.status(400).json({error:"Enter a message (max 4096 characters)"});
+ if(!c.taken_over)return res.status(409).json({error:"Take over this conversation before replying"});
+ if(!c.last_inbound_at||Date.now()-c.last_inbound_at>=24*3600000)return res.status(409).json({error:"Customer service window closed. An approved template is required."});
+ if(!bot.meta_phone_id||!bot.meta_token||!Bots.phoneAvailable(bot.id,bot.meta_phone_id))return res.status(409).json({error:"WhatsApp connection unavailable"});
+ if(c.sending)return res.status(409).json({error:"A reply is already being sent"});
+ c.sending=true;
+ try{const sent=await sendWhatsApp(bot,c.customer,text);if(!sent?.messages?.[0]?.id)throw Error("Not accepted");Messages.add(c.id,bot.id,"human",text,{delivery:"accepted"});Conversations.touch(c.id,text.slice(0,120));res.json({ok:true})}catch{res.status(502).json({error:"Meta did not confirm the reply. Check the connection before retrying."})}finally{delete c.sending}
+});
 
 // ─── Meta Embedded Signup config for SaaS onboarding ─────────────────────────
 app.get("/api/meta/app-config", auth, (_req, res) => {
@@ -221,7 +249,7 @@ app.get("/api/meta/app-config", auth, (_req, res) => {
     configId: META_CONFIG_ID,
     apiVersion: META_API_VERSION,
     redirectUri: `${PUBLIC_BASE_URL}/auth/facebook/callback`,
-    ready: Boolean(META_APP_ID && META_CONFIG_ID),
+    ready: Boolean(META_APP_ID && META_CONFIG_ID && META_APP_SECRET),
   });
 });
 
@@ -281,7 +309,7 @@ app.post("/api/bots/:botId/embedded-signup", auth, ownBot, async (req, res) => {
 
     res.json({
       ok: true,
-      bot: updated,
+      bot: publicBot(updated),
       phone_number_id: phoneId,
       waba_id: wabaId,
       business_id: businessId,
@@ -295,9 +323,9 @@ app.post("/api/bots/:botId/embedded-signup", auth, ownBot, async (req, res) => {
 
 // ─── Test console: simulate a customer message (no WhatsApp needed) ────────────
 app.post("/api/bots/:botId/test", auth, ownBot, async (req, res) => {
-  const { customer, text } = req.body || {};
-  const result = await handleInbound({ bot: req.bot, customer: customer || "demo-customer", text: text || "Hi" });
-  res.json(result);
+  const { text,history } = req.body || {};
+  if(typeof text!=="string"||!text.trim()||text.length>4000)return res.status(400).json({error:"Enter a test message"});
+  try{res.json(await simulate({bot:req.bot,text,history:Array.isArray(history)?history:[]}))}catch{res.status(502).json({error:"AI test temporarily unavailable"})}
 });
 
 // ─── Meta webhook: verification (GET) ─────────────────────────────────────────
@@ -317,13 +345,17 @@ app.get("/webhook", (req, res) => {
 
 // ─── Meta webhook: incoming messages (POST) ───────────────────────────────────
 app.post("/webhook", async (req, res) => {
+  if(!META_APP_SECRET)return res.sendStatus(503);
+  const got=Buffer.from(req.get("X-Hub-Signature-256")||"");
+  const want=Buffer.from("sha256="+crypto.createHmac("sha256",META_APP_SECRET).update(req.rawBody||Buffer.alloc(0)).digest("hex"));
+  if(got.length!==want.length||!crypto.timingSafeEqual(got,want))return res.sendStatus(401);
   res.sendStatus(200); // ack immediately; process async
   try {
     const msgs = parseMetaWebhook(req.body);
-    for (const { phoneId, customer, text } of msgs) {
+    for (const { phoneId, customer, text, metaId, timestamp } of msgs) {
       const bot = Bots.byPhoneId(phoneId);
       if (!bot) { console.warn("no bot for phoneId", phoneId); continue; }
-      await handleInbound({ bot, customer, text });
+      await handleInbound({ bot, customer, text, metaId, timestamp });
     }
   } catch (e) {
     console.error("webhook processing error:", e.message);
@@ -334,8 +366,8 @@ app.post("/webhook", async (req, res) => {
 app.get("/api/health", (_req, res) => res.json({ status: "ok", time: new Date().toISOString() }));
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`🚀 WA Agent Platform on :${PORT}`));
+if(require.main===module)app.listen(PORT, () => console.log(`🚀 WA Agent Platform on :${PORT}`));
 
-for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { try { flush(); } catch {} process.exit(0); });
+if(require.main===module)for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { try { flush(); } catch {} process.exit(0); });
 
 module.exports = app;

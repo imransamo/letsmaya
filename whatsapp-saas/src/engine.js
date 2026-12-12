@@ -17,6 +17,7 @@ const axios = require("axios");
 const Anthropic = require("@anthropic-ai/sdk");
 const { Bots, Conversations, Messages, Leads } = require("./db");
 const { extractLead } = require("./templates");
+const { promptFor } = require("./workspace");
 
 const META_API_VERSION = process.env.META_API_VERSION || "v21.0";
 const GLOBAL_ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || "";
@@ -37,7 +38,7 @@ async function tryDeepSeek(bot, history) {
       model: DEEPSEEK_MODEL,
       max_tokens: 600,
       messages: [
-        { role: "system", content: bot.system_prompt },
+        { role: "system", content: promptFor(bot) },
         ...history.map((m) => ({ role: m.role, content: m.content })),
       ],
     },
@@ -50,9 +51,9 @@ async function tryDeepSeek(bot, history) {
 async function sendWhatsApp(bot, toPhone, text) {
   const clean = String(toPhone).replace(/\D/g, "");
   if (!bot.meta_phone_id || !bot.meta_token) {
-    console.log(`[DEMO SEND → ${clean}] ${text}`);
     return { demo: true };
   }
+  if(!/^\d{7,15}$/.test(clean)||!text||String(text).length>4096)throw Error("Invalid outbound message");
   const url = `https://graph.facebook.com/${META_API_VERSION}/${bot.meta_phone_id}/messages`;
   const res = await axios.post(
     url,
@@ -79,7 +80,7 @@ async function think(bot, history) {
       const reply = await tryDeepSeek(bot, history);
       if (reply) return reply;
     } catch (e) {
-      console.error("DeepSeek error, falling back to Claude:", e.response?.data || e.message);
+      console.error("DeepSeek error, falling back to Claude:", e.response?.status || "provider_error");
     }
   }
 
@@ -87,7 +88,7 @@ async function think(bot, history) {
     const msg = await anthropic.messages.create({
       model: MODEL,
       max_tokens: 600,
-      system: [{ type: "text", text: bot.system_prompt, cache_control: { type: "ephemeral" } }],
+      system: [{ type: "text", text: promptFor(bot), cache_control: { type: "ephemeral" } }],
       messages: history.map((m) => ({ role: m.role, content: m.content })),
     });
     return msg.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
@@ -106,35 +107,42 @@ async function alertManager(bot, customer, lead) {
 
 // ─── Main entry: process one inbound message ──────────────────────────────────
 // Returns the reply text (handy for the dashboard test console & demos).
-async function handleInbound({ bot, customer, text }) {
-  const conv = Conversations.getOrCreate(bot.id, bot.tenant_id, customer);
-  Messages.add(conv.id, bot.id, "user", text);
-
-  const history = Messages.history(conv.id, 20);
-  let raw;
-  try {
-    raw = await think(bot, history);
-  } catch (e) {
-    console.error("Claude error:", e.message);
-    raw = "Sorry, I hit a small technical issue — please try again in a moment!";
-  }
-
-  const { clean, lead } = extractLead(raw);
-
-  if (lead) {
-    Leads.create({ bot_id: bot.id, tenant_id: bot.tenant_id, customer, type: lead.type, detail: lead.detail });
-    await alertManager(bot, customer, lead);
-  }
-
-  Messages.add(conv.id, bot.id, "assistant", clean);
-  Conversations.touch(conv.id, clean.slice(0, 120));
-
-  try { await sendWhatsApp(bot, customer, clean); }
-  catch (e) { console.error("send failed:", e.response?.data || e.message); }
-
-  return { reply: clean, lead };
+async function simulate({bot,history=[],text}){
+ const h=history.slice(-18).map(m=>({role:m.role,content:m.content})).filter(m=>['user','assistant'].includes(m.role)&&typeof m.content==='string').map(m=>({...m,content:m.content.slice(0,4000)}));
+ const out=extractLead(await think(bot,[...h,{role:'user',content:text}]));
+ return {...out,reply:out.clean||'Please tell us how we can help.',demo:!GLOBAL_DEEPSEEK_KEY&&!anthropic};
 }
-
+const queues=new Map();
+function handleInbound(input){
+ const key=input.bot.id+':'+input.customer;
+ const job=(queues.get(key)||Promise.resolve()).catch(()=>{}).then(()=>processInbound(input));
+ queues.set(key,job);
+ return job.finally(()=>{if(queues.get(key)===job)queues.delete(key)});
+}
+async function processInbound({bot,customer,text,metaId,timestamp}){
+ if(!bot.active||!metaId||!/^\d{7,15}$/.test(customer)||!text)return {ignored:true};
+ if(Messages.hasInbound(bot.id,metaId))return {duplicate:true};
+ const conv=Conversations.getOrCreate(bot.id,bot.tenant_id,customer);
+ Messages.add(conv.id,bot.id,'user',text,{meta_id:metaId});
+ Conversations.update(conv.id,{last_inbound_at:Math.min(Date.now(),timestamp||Date.now())});
+ Conversations.touch(conv.id,text.slice(0,120));
+ if(conv.taken_over)return {paused:true};
+ let out;
+ try{out=extractLead(await think(bot,Messages.history(conv.id,20)))}catch{out={clean:'Sorry, we are unable to reply right now. Our team can assist.',lead:null}}
+ if(out.lead){
+  Leads.create({bot_id:bot.id,tenant_id:bot.tenant_id,customer,type:out.lead.type,detail:out.lead.detail});
+  Conversations.update(conv.id,{tag:out.lead.type,needs_human:conv.needs_human||['complaint','callback'].includes(out.lead.type)});
+ }
+ // Re-check handoff and routing after model latency; a human may have taken over.
+ if(conv.taken_over||!bot.active||Bots.byPhoneId(bot.meta_phone_id)!==bot)return {paused:true};
+ const reply=out.clean||'Please tell us how we can help.';
+ let accepted=false;
+ try{const sent=await sendWhatsApp(bot,customer,reply);accepted=!!sent?.messages?.[0]?.id}catch{console.error('WhatsApp reply failed')}
+ Messages.add(conv.id,bot.id,'assistant',reply,{delivery:accepted?'accepted':'failed'});
+ if(accepted){Conversations.touch(conv.id,reply.slice(0,120));if(out.lead&&!conv.taken_over)await alertManager(bot,customer,out.lead);}
+ else Conversations.update(conv.id,{needs_human:true});
+ return {reply,lead:out.lead,accepted};
+}
 // ─── Meta webhook payload → normalised messages ───────────────────────────────
 function parseMetaWebhook(body) {
   const out = [];
@@ -144,11 +152,11 @@ function parseMetaWebhook(body) {
       const phoneId = value.metadata?.phone_number_id;
       for (const m of value.messages || []) {
         if (m.type !== "text") continue;
-        out.push({ phoneId, customer: m.from, text: m.text?.body || "" });
+        out.push({ phoneId, customer: m.from, text: m.text?.body || "", metaId:m.id, timestamp:Number(m.timestamp)*1000 });
       }
     }
   }
   return out;
 }
 
-module.exports = { handleInbound, parseMetaWebhook, sendWhatsApp, Bots };
+module.exports = { handleInbound, parseMetaWebhook, sendWhatsApp, simulate, Bots };
