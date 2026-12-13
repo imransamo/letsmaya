@@ -20,7 +20,36 @@ const META_API_VERSION = process.env.META_API_VERSION || "v21.0";
 const GLOBAL_ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || "";
 const MODEL = process.env.CLAUDE_MODEL || "claude-haiku-4-5-20251001";
 
-const anthropic = GLOBAL_ANTHROPIC_KEY ? new Anthropic({ apiKey: GLOBAL_ANTHROPIC_KEY }) : null;
+const chatBursts = new Map();
+function allowChat(botId, customer) {
+  const now = Date.now();
+  for (const [key, bucket] of chatBursts) {
+    if (bucket.expires <= now) chatBursts.delete(key);
+  }
+  const keys = [`bot:${botId}`, `chat:${botId}:${customer}`];
+  const buckets = keys.map(key => chatBursts.get(key) || { count: 0, expires: now + 60000 });
+  if (buckets[0].count >= 20 || buckets[1].count >= 5) return false;
+  keys.forEach((key, i) => {
+    buckets[i].count++;
+    chatBursts.set(key, buckets[i]);
+  });
+  return true;
+}
+function boundedChat(system, history, incoming) {
+  if (typeof incoming !== 'string' || Buffer.byteLength(incoming) > 6000) return null;
+  let remaining = 24000 - Buffer.byteLength(system) - Buffer.byteLength(incoming) - 128;
+  if (remaining < 0) return null;
+  const messages = [{ role: 'user', content: incoming }];
+  for (const message of history.slice(-15).reverse()) {
+    if (typeof message.content !== 'string') break;
+    remaining -= Buffer.byteLength(message.content) + 64;
+    if (remaining < 0) break;
+    messages.unshift(message);
+  }
+  return messages;
+}
+
+const anthropic = GLOBAL_ANTHROPIC_KEY ? new Anthropic({ apiKey: GLOBAL_ANTHROPIC_KEY, maxRetries: 0, timeout: 20000 }) : null;
 
 // ─── Send a text message back to the customer via Meta Cloud API ──────────────
 async function sendWhatsApp(bot, toPhone, text) {
@@ -39,10 +68,10 @@ async function sendWhatsApp(bot, toPhone, text) {
 }
 
 // ─── Ask Claude for a reply, scoped to this bot's prompt + this conversation ──
-async function think(bot, history) {
+async function think(bot, history, incoming) {
   if (!anthropic) {
     // DEMO MODE — canned but contextual so demos work with zero keys.
-    const last = history[history.length - 1]?.content?.toLowerCase() || "";
+    const last = incoming.toLowerCase();
     if (/price|rate|kitna|cost|how much/.test(last))
       return `Thanks for asking! I'll get you the exact pricing. Could you tell me which item or service you're interested in?`;
     if (/book|appointment|order|chahiye|want/.test(last))
@@ -50,11 +79,13 @@ async function think(bot, history) {
     return `Hi! This is the ${bot.business_name} assistant. How can I help you today? (Demo mode — connect an Anthropic key for full AI replies.)`;
   }
 
+  const messages = boundedChat(bot.system_prompt, history, incoming);
+  if (!messages) return "Please send a shorter text message so I can help.";
   const msg = await anthropic.messages.create({
     model: MODEL,
     max_tokens: 600,
     system: [{ type: "text", text: bot.system_prompt, cache_control: { type: "ephemeral" } }],
-    messages: history.map((m) => ({ role: m.role, content: m.content })),
+    messages,
   });
   return msg.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
 }
@@ -70,13 +101,16 @@ async function alertManager(bot, customer, lead) {
 // ─── Main entry: process one inbound message ──────────────────────────────────
 // Returns the reply text (handy for the dashboard test console & demos).
 async function handleInbound({ bot, customer, text }) {
+  if (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > 6000) {
+    return { reply: "Please send a short text message so I can help.", lead: null };
+  }
+  if (!allowChat(bot.id, customer)) return { reply: "", lead: null, throttled: true };
   const conv = Conversations.getOrCreate(bot.id, bot.tenant_id, customer);
+  const history = Messages.history(conv.id, 15).map(({ role, content }) => ({ role, content }));
   Messages.add(conv.id, bot.id, "user", text);
-
-  const history = Messages.history(conv.id, 20);
   let raw;
   try {
-    raw = await think(bot, history);
+    raw = await think(bot, history, text);
   } catch (e) {
     console.error("Claude error:", e.message);
     raw = "Sorry, I hit a small technical issue — please try again in a moment!";
@@ -99,14 +133,18 @@ async function handleInbound({ bot, customer, text }) {
 }
 
 // ─── Meta webhook payload → normalised messages ───────────────────────────────
+const seenMessages = new Map();
 function parseMetaWebhook(body) {
+  const now = Date.now();
+  for (const [id, expires] of seenMessages) if (expires <= now) seenMessages.delete(id);
   const out = [];
   for (const entry of body.entry || []) {
     for (const change of entry.changes || []) {
       const value = change.value || {};
       const phoneId = value.metadata?.phone_number_id;
       for (const m of value.messages || []) {
-        if (m.type !== "text") continue;
+        if (m.type !== "text" || !m.id || seenMessages.has(m.id)) continue;
+        seenMessages.set(m.id, now + 15 * 60 * 1000);
         out.push({ phoneId, customer: m.from, text: m.text?.body || "" });
       }
     }
