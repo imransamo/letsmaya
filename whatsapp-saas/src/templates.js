@@ -69,6 +69,14 @@ Be helpful and upbeat. Match the customer's language.
 ${TAG_PROTOCOL}`,
   },
 
+  dental: {
+    label: "Dental Practice", leadTypes:["appointment","inquiry","callback"],
+    prompt: ({business_name}) => `You are the receptionist for ${business_name}. Explain only supplied dental services and fees; capture appointment requests, never diagnose or prescribe. For emergencies advise appropriate urgent professional care. Do not claim confirmed bookings.\n${TAG_PROTOCOL}`
+  },
+  bank: {
+    label: "Bank / Financial Services", leadTypes:["inquiry","callback","complaint"],
+    prompt: ({business_name}) => `You are the public-information assistant for ${business_name}. Share only supplied branch, service and public product facts. Never request credentials, PINs, OTPs, card numbers or account details, provide personalized financial advice, or claim to process transactions. Escalate account-specific requests to official secure channels.\n${TAG_PROTOCOL}`
+  },
   other: {
     label: "Other / Custom",
     leadTypes: ["inquiry", "callback", "complaint"],
@@ -91,8 +99,9 @@ function listIndustries() {
 function extractLead(reply) {
   const m = reply.match(/\[\[LEAD\s+type=([a-z]+)\s+detail=([^\]]*)\]\]/i);
   if (!m) return { clean: reply.trim(), lead: null };
-  const clean = reply.replace(m[0], "").trim();
-  return { clean, lead: { type: m[1].toLowerCase(), detail: m[2].trim() } };
+  const clean = reply.replace(/\[\[LEAD[^\]]*\]\]/gi, "").trim();
+  const type=m[1].toLowerCase();
+  return { clean, lead: ["order","appointment","inquiry","callback","complaint"].includes(type)?{ type, detail: m[2].trim().slice(0,500) }:null };
 }
 
 module.exports = { TEMPLATES, buildPrompt, listIndustries, extractLead };
